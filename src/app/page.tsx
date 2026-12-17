@@ -36,6 +36,31 @@ const STATUS_LABELS: Record<string, string> = {
   longform: '롱폼후보',
 };
 
+// 대본 스타일을 바꾸고 싶으면 아래 문구만 고치면 됩니다.
+function buildScriptRequest(item: CaseItem, text: string) {
+  return `아래 실제 판례를 바탕으로 45초 분량의 유튜브 쇼츠 '실화 사연' 대본과 4~6컷 2D 밈 이미지 프롬프트를 작성해줘.
+
+[대본 규칙]
+1. 친구에게 털어놓듯 반말 구어체로 작성 (존댓말 금지)
+2. 구성: 반복되는 상황 2 : 의외의 행동 3 : 법원 결과 3
+3. 특정인 단서(지역·직업·정확한 날짜)와 욕설은 제외하거나 순화
+4. 마지막 한 줄은 질문이 아니라 판결을 생활말로 정리
+5. 판례에 적힌 사실과 판결 결과만 사용하고, 없는 사건 경위·금액·결과는 지어내지 말 것
+6. 대본 아래에 핵심 사실마다 근거가 된 판결문 구절을 짧게 적을 것
+
+[출력 형식]
+## 대본
+## 컷 프롬프트 (4~6컷, 컷당 한 줄)
+## 사실 확인
+
+[사건 정보]
+법원·사건번호: ${item.court} ${item.case_no}
+사건명: ${item.case_name || '-'}
+원문: ${item.source_url}
+
+${text}`;
+}
+
 export default function Home() {
   const [unlocked, setUnlocked] = useState(false);
   const [pinInput, setPinInput] = useState('');
@@ -50,7 +75,9 @@ export default function Home() {
   const [savedCases, setSavedCases] = useState<CaseItem[]>([]);
   const [excludedIds, setExcludedIds] = useState<string[]>([]);
   const [activeCase, setActiveCase] = useState<CaseItem | null>(null);
-  const [scriptLoading, setScriptLoading] = useState(false);
+  const [fullText, setFullText] = useState('');
+  const [fullTextState, setFullTextState] = useState<'loading' | 'ready' | 'failed'>('loading');
+  const [scriptCopied, setScriptCopied] = useState(false);
   const [copied, setCopied] = useState(false);
 
   useEffect(() => {
@@ -62,6 +89,31 @@ export default function Home() {
   useEffect(() => {
     if (unlocked) fetchVault();
   }, [unlocked]);
+
+  // 소재를 열면 판결문 전문을 미리 받아 둡니다(누르는 즉시 복사되도록).
+  const activeId = activeCase?.prec_id;
+  useEffect(() => {
+    if (!activeId) return;
+    let cancelled = false;
+    setFullText('');
+    setFullTextState('loading');
+    setScriptCopied(false);
+    (async () => {
+      try {
+        const res = await fetch(`/api/law?id=${encodeURIComponent(activeId)}`);
+        const data = await res.json();
+        if (!res.ok || !data.full_text) throw new Error(data.error);
+        if (cancelled) return;
+        setFullText(data.full_text);
+        setFullTextState('ready');
+      } catch {
+        if (!cancelled) setFullTextState('failed');
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [activeId]);
 
   async function handleUnlock(e: React.FormEvent) {
     e.preventDefault();
@@ -99,7 +151,7 @@ export default function Home() {
       const lawRes = await fetch('/api/law', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({excludeIds: excludedIds}),
+        body: JSON.stringify({ category, excludeIds: excludedIds }),
       });
       const lawData = await lawRes.json();
       if (!lawRes.ok) throw new Error(lawData.error || '판례 조회 실패');
@@ -108,24 +160,42 @@ export default function Home() {
         return;
       }
 
-      const aiRes = await fetch('/api/ai', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ mode: 'filter', cases: lawData.cases }),
-      });
-      const aiData = await aiRes.json();
-      if (!aiRes.ok) throw new Error(aiData.error || 'AI 필터링 실패');
+      // AI 요약이 실패해도 판례 원문은 그대로 보여줍니다.
+      let merged: CaseItem[] = [];
+      let aiError = '';
+      try {
+        const aiRes = await fetch('/api/ai', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ mode: 'filter', cases: lawData.cases }),
+        });
+        const aiData = await aiRes.json();
+        if (!aiRes.ok) throw new Error(aiData.error || 'AI 필터링 실패');
 
-      const merged: CaseItem[] = (aiData.results || []).map((r: any) => {
-        const origin = lawData.cases.find((c: any) => c.prec_id === String(r.prec_id));
-        if (!origin) return null;
-        return {
-          ...origin,
-          hook_title: r.hook_title,
-          summary: r.summary,
+        merged = (aiData.results || []).map((r: any) => {
+          const origin = lawData.cases.find((c: any) => c.prec_id === String(r.prec_id));
+          if (!origin) return null;
+          return {
+            ...origin,
+            hook_title: r.hook_title,
+            summary: r.summary,
+            status: 'saved',
+          };
+        }).filter(Boolean);
+        if (merged.length === 0) aiError = 'AI가 고른 판례가 없습니다.';
+      } catch (err: any) {
+        aiError = err.message || 'AI 필터링 실패';
+      }
+
+      if (aiError) {
+        setError(`AI 요약에 실패해 판례 원문을 그대로 보여드립니다. (${aiError})`);
+        merged = lawData.cases.map((c: any) => ({
+          ...c,
+          hook_title: c.case_name || c.case_no,
+          summary: c.raw_text.length > 200 ? `${c.raw_text.slice(0, 200)}…` : c.raw_text,
           status: 'saved',
-        };
-      }).filter(Boolean);
+        }));
+      }
 
       setCandidates(merged);
     } catch (err: any) {
@@ -169,26 +239,13 @@ export default function Home() {
     }
   }
 
-  async function handleGenerateScript(item: CaseItem) {
-    setScriptLoading(true);
+  async function copyForScript(item: CaseItem) {
     try {
-      const res = await fetch('/api/ai', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          mode: 'script',
-          case_no: item.case_no,
-          court: item.court,
-          raw_text: item.raw_text,
-          summary: item.summary,
-        }),
-      });
-      const data = await res.json();
-      if (data.text) {
-        await updateCase(item, { script: data.text, status: 'scripted' });
-      }
-    } finally {
-      setScriptLoading(false);
+      await navigator.clipboard.writeText(buildScriptRequest(item, fullText || item.raw_text || item.summary));
+      setScriptCopied(true);
+      setTimeout(() => setScriptCopied(false), 2000);
+    } catch {
+      alert('복사하지 못했습니다. 화면을 한 번 누른 뒤 다시 시도해 주세요.');
     }
   }
 
@@ -421,18 +478,50 @@ export default function Home() {
             </div>
 
             <button
-              onClick={() => handleGenerateScript(activeCase)}
-              disabled={scriptLoading}
-              className="w-full h-12 rounded-2xl bg-[#3182F6] text-white font-semibold text-[14px] mb-4 disabled:opacity-60"
+              onClick={() => copyForScript(activeCase)}
+              disabled={fullTextState === 'loading'}
+              className="w-full h-12 rounded-2xl bg-[#3182F6] text-white font-semibold text-[14px] mb-2 disabled:opacity-60"
             >
-              {scriptLoading ? 'AI 대본·컷 프롬프트 생성 중...' : '반말 쇼츠 대본 + 컷 프롬프트 생성'}
+              {fullTextState === 'loading'
+                ? '판결문 불러오는 중...'
+                : scriptCopied
+                  ? '복사됨! AI에 붙여넣으세요'
+                  : '판결문 + 대본 지시문 복사'}
             </button>
+            {fullTextState === 'failed' && (
+              <p className="text-[12px] text-[#E11D48] mb-2">
+                판결문 전문을 불러오지 못해 저장된 요지만 복사됩니다.
+              </p>
+            )}
+            <div className="flex gap-2 mb-4">
+              {[
+                ['Claude 열기', 'https://claude.ai/new'],
+                ['Gemini 열기', 'https://gemini.google.com/app'],
+              ].map(([label, href]) => (
+                <a
+                  key={href}
+                  href={href}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="flex-1 h-11 rounded-2xl bg-[#E8F3FF] text-[#3182F6] font-semibold text-[13px] inline-flex items-center justify-center gap-1.5"
+                >
+                  {label} <ExternalLink size={14} />
+                </a>
+              ))}
+            </div>
 
             <textarea
               value={activeCase.script || ''}
               onChange={(e) => setActiveCase({ ...activeCase, script: e.target.value })}
-              onBlur={() => updateCase(activeCase, { script: activeCase.script || '' })}
-              placeholder="생성된 대본과 프롬프트가 여기에 표시되며 수정 후 바깥을 클릭하면 자동 저장됩니다."
+              onBlur={() =>
+                updateCase(activeCase, {
+                  script: activeCase.script || '',
+                  ...(activeCase.script?.trim() && activeCase.status === 'saved'
+                    ? { status: 'scripted' as const }
+                    : {}),
+                })
+              }
+              placeholder="AI가 써준 대본을 여기에 붙여넣고 바깥을 클릭하면 자동 저장됩니다."
               className="w-full min-h-[220px] rounded-2xl bg-[#F2F4F6] p-4 text-[13px] leading-relaxed text-[#191F28] outline-none"
             />
           </div>
