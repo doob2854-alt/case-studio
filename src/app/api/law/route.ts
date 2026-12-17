@@ -11,7 +11,7 @@ const KEYWORD_MAP: Record<string, string[]> = {
 export async function POST(req: Request) {
   try {
     const { category = 'random', excludeIds = [] } = await req.json();
-    const oc = process.env.LAW_OC;
+    const oc = (process.env.LAW_OC || '').trim();
     if (!oc) {
       return NextResponse.json({ error: 'LAW_OC 환경변수가 없습니다.' }, { status: 500 });
     }
@@ -24,7 +24,26 @@ export async function POST(req: Request) {
     )}&target=prec&type=JSON&search=2&display=20&query=${encodeURIComponent(query)}`;
 
     const listRes = await fetch(searchUrl, { cache: 'no-store' });
-    const listData = await listRes.json();
+    const listText = await listRes.text();
+
+    let listData: any;
+    try {
+      listData = JSON.parse(listText);
+    } catch {
+      return NextResponse.json(
+        { error: `법제처 응답이 JSON이 아닙니다: ${listText.slice(0, 200)}` },
+        { status: 502 }
+      );
+    }
+
+    // 법제처가 에러(사용자 검증 실패, 필수입력요소 등)를 보낸 경우 그대로 표시
+    if (listData?.result && listData?.msg) {
+      return NextResponse.json(
+        { error: `법제처 API 오류: ${listData.result} (${listData.msg})` },
+        { status: 400 }
+      );
+    }
+
     const rawItems = listData?.PrecSearch?.prec || [];
     const items = Array.isArray(rawItems) ? rawItems : [rawItems];
 
@@ -59,9 +78,12 @@ export async function POST(req: Request) {
       })
     );
 
+    const validCases = details.filter((c) => c && c.raw_text.length > 30);
+
     return NextResponse.json({
       query,
-      cases: details.filter((c) => c && c.raw_text.length > 30),
+      cases: validCases,
+      debug_total: items.length,
     });
   } catch (err: any) {
     return NextResponse.json({ error: err?.message || '판례 조회 실패' }, { status: 500 });
