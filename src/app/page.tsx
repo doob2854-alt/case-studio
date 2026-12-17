@@ -61,6 +61,18 @@ function buildScriptRequest(item: CaseItem, text: string) {
 ${text}`;
 }
 
+const CARD_COUNT = 5;
+
+// AI 요약이 없는 판례는 사건명과 원문 요지로 보여줍니다.
+function toPlainCard(c: any): CaseItem {
+  return {
+    ...c,
+    hook_title: c.case_name || c.case_no,
+    summary: c.raw_text.length > 200 ? `${c.raw_text.slice(0, 200)}…` : c.raw_text,
+    status: 'saved',
+  };
+}
+
 export default function Home() {
   const [unlocked, setUnlocked] = useState(false);
   const [pinInput, setPinInput] = useState('');
@@ -137,7 +149,11 @@ export default function Home() {
       .from('cases')
       .select('*')
       .order('updated_at', { ascending: false });
-    if (!error && data) {
+    if (error) {
+      setError(`소재함을 불러오지 못했습니다. (${error.code || ''} ${error.message})`);
+      return;
+    }
+    if (data) {
       setExcludedIds(data.map((d) => d.prec_id));
       setSavedCases(data.filter((d) => d.status !== 'passed'));
     }
@@ -189,15 +205,12 @@ export default function Home() {
 
       if (aiError) {
         setError(`AI 요약에 실패해 판례 원문을 그대로 보여드립니다. (${aiError})`);
-        merged = lawData.cases.map((c: any) => ({
-          ...c,
-          hook_title: c.case_name || c.case_no,
-          summary: c.raw_text.length > 200 ? `${c.raw_text.slice(0, 200)}…` : c.raw_text,
-          status: 'saved',
-        }));
       }
 
-      setCandidates(merged);
+      // 같은 판례는 한 번만 남기고, AI가 적게 골랐으면 나머지 판례로 채웁니다.
+      merged = merged.filter((m, i) => merged.findIndex((x) => x.prec_id === m.prec_id) === i);
+      const rest = lawData.cases.filter((c: any) => !merged.some((m) => m.prec_id === c.prec_id));
+      setCandidates([...merged, ...rest.map(toPlainCard)].slice(0, CARD_COUNT));
     } catch (err: any) {
       setError(err.message || '오류가 발생했습니다.');
     } finally {
@@ -221,10 +234,12 @@ export default function Home() {
       updated_at: new Date().toISOString(),
     };
     const { error } = await supabase.from('cases').upsert(payload, { onConflict: 'prec_id' });
-    if (!error) {
-      setCandidates((prev) => prev.filter((c) => c.prec_id !== item.prec_id));
-      await fetchVault();
+    if (error) {
+      alert(`저장하지 못했습니다.\n(${error.code || ''} ${error.message})`);
+      return;
     }
+    setCandidates((prev) => prev.filter((c) => c.prec_id !== item.prec_id));
+    await fetchVault();
   }
 
   async function updateCase(item: CaseItem, patch: Partial<CaseItem>) {
@@ -232,7 +247,9 @@ export default function Home() {
       .from('cases')
       .update({ ...patch, updated_at: new Date().toISOString() })
       .eq('prec_id', item.prec_id);
-    if (!error) {
+    if (error) {
+      alert(`저장하지 못했습니다.\n(${error.code || ''} ${error.message})`);
+    } else {
       const updated = { ...item, ...patch };
       setActiveCase(updated);
       setSavedCases((prev) => prev.map((c) => (c.prec_id === item.prec_id ? updated : c)));
