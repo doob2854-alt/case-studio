@@ -2,6 +2,7 @@ import { NextResponse } from 'next/server';
 
 // 법제처 Open API(국가법령정보 공동활용)에서 "실제 판례"만 가져오는 라우트입니다.
 //  - POST /api/law : 앱 화면에서 쓰는 판례 조회
+//  - GET  /api/law?id=판례일련번호 : 대본 작성용 판결문 전문
 //  - GET  /api/law : 연결 진단 (브라우저 주소창에서 바로 열어 확인)
 
 export const dynamic = 'force-dynamic';
@@ -19,6 +20,7 @@ const LIST_SIZE = 100; // 법제처 목록 API 최대값
 const MAX_CASES = 8;
 const MAX_PAGES = 3;
 const MAX_TEXT = 1500;
+const MAX_FULL_TEXT = 30_000;
 
 const KEYWORD_MAP: Record<string, string[]> = {
   random: ['층간소음', '임대차', '부정행위', '손해배상', '모욕'],
@@ -225,8 +227,43 @@ export async function POST(req: Request) {
   }
 }
 
+// 판시사항·판결요지와 함께 사건 경위가 담긴 판결문 본문까지 가져옵니다.
+async function getFullText(id: string): Promise<string> {
+  const data = await callLaw('lawService.do', { target: 'prec', ID: id });
+  const info = isObject(data.PrecService) ? data.PrecService : {};
+  const sections: [string, unknown][] = [
+    ['판시사항', info.판시사항],
+    ['판결요지', info.판결요지],
+    ['판결문 본문', info.판례내용],
+  ];
+  const text = sections
+    .map(([title, value]) => [title, cleanHtml(value)])
+    .filter(([, value]) => value)
+    .map(([title, value]) => `[${title}]\n${value}`)
+    .join('\n\n');
+  if (!text) throw new LawApiError('이 판례는 판결문 본문이 제공되지 않습니다.');
+  return text.length > MAX_FULL_TEXT
+    ? `${text.slice(0, MAX_FULL_TEXT)}\n\n(본문이 길어 이후 내용은 생략됨)`
+    : text;
+}
+
+export async function GET(req: Request) {
+  const id = new URL(req.url).searchParams.get('id');
+  if (id === null) return diagnose();
+  if (!/^\d{1,12}$/.test(id)) {
+    return NextResponse.json({ error: '잘못된 판례 번호입니다.' }, { status: 400 });
+  }
+  try {
+    return NextResponse.json({ full_text: await getFullText(id) });
+  } catch (err) {
+    const message = err instanceof Error ? err.message : '판결문 조회 실패';
+    console.error('[law] 판결문 조회 실패:', message);
+    return NextResponse.json({ error: message }, { status: 502 });
+  }
+}
+
 // 연결 진단: 같은 요청을 Referer 있이/없이 한 번씩 보내 비교합니다.
-export async function GET() {
+async function diagnose() {
   const check = async (sendReferer: boolean) => {
     try {
       const { total, items } = await searchCases('임대차', 1, 1, sendReferer);
