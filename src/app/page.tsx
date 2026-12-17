@@ -99,7 +99,7 @@ export default function Home() {
       const lawRes = await fetch('/api/law', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ category, excludeIds }),
+        body: JSON.stringify({excludeIds: excludedIds}),
       });
       const lawData = await lawRes.json();
       if (!lawRes.ok) throw new Error(lawData.error || '판례 조회 실패');
