@@ -8,6 +8,10 @@ const KEYWORD_MAP: Record<string, string[]> = {
   work: ['부당해고', '직장 내 괴롭힘', '임금'],
 };
 
+const LAW_HEADERS = {
+  Referer: 'https://case-studio-nine.vercel.app/',
+};
+
 export async function POST(req: Request) {
   try {
     const { category = 'random', excludeIds = [] } = await req.json();
@@ -23,7 +27,10 @@ export async function POST(req: Request) {
       oc
     )}&target=prec&type=JSON&search=2&display=20&query=${encodeURIComponent(query)}`;
 
-    const listRes = await fetch(searchUrl, { cache: 'no-store' });
+    const listRes = await fetch(searchUrl, {
+      cache: 'no-store',
+      headers: LAW_HEADERS,
+    });
     const listText = await listRes.text();
 
     let listData: any;
@@ -36,7 +43,6 @@ export async function POST(req: Request) {
       );
     }
 
-    // 법제처가 에러(사용자 검증 실패, 필수입력요소 등)를 보낸 경우 그대로 표시
     if (listData?.result && listData?.msg) {
       return NextResponse.json(
         { error: `법제처 API 오류: ${listData.result} (${listData.msg})` },
@@ -59,7 +65,10 @@ export async function POST(req: Request) {
           const detailUrl = `https://www.law.go.kr/DRF/lawService.do?OC=${encodeURIComponent(
             oc
           )}&target=prec&ID=${id}&type=JSON`;
-          const dRes = await fetch(detailUrl, { cache: 'no-store' });
+          const dRes = await fetch(detailUrl, {
+            cache: 'no-store',
+            headers: LAW_HEADERS,
+          });
           const dData = await dRes.json();
           const info = dData?.PrecService || {};
           return {
