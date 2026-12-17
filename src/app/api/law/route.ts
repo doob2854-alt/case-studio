@@ -18,6 +18,8 @@ const USER_AGENT = `Mozilla/5.0 (compatible; CaseStudio/1.0; +${REFERER})`;
 const TIMEOUT_MS = 10_000;
 const LIST_SIZE = 100; // 법제처 목록 API 최대값
 const MAX_CASES = 8;
+const MIN_CASES = 5;
+const SEARCH_BUDGET_MS = 20_000;
 const MAX_PAGES = 3;
 const MAX_TEXT = 1500;
 const MAX_FULL_TEXT = 30_000;
@@ -155,7 +157,8 @@ async function searchCases(query: string, page = 1, display = LIST_SIZE, sendRef
   return { total: Number(toText(data.PrecSearch.totalCnt)) || 0, items };
 }
 
-async function getCase(item: Json, category: string): Promise<CaseItem> {
+// 주제와 무관하거나 내용이 없는 판례는 null을 돌려줍니다.
+async function getCase(item: Json, category: string, must?: RegExp): Promise<CaseItem | null> {
   const id = toText(item.판례일련번호);
   const data = await callLaw('lawService.do', { target: 'prec', ID: id });
   const info = isObject(data.PrecService) ? data.PrecService : {};
@@ -163,22 +166,35 @@ async function getCase(item: Json, category: string): Promise<CaseItem> {
   // 하급심은 판시사항·판결요지가 비어 있는 경우가 있어 판결문 본문으로 대신합니다.
   const summary = [info.판시사항, info.판결요지].map(cleanHtml).filter(Boolean).join('\n\n');
 
+  const content = cleanHtml(info.판례내용);
+  const text = summary || content;
+  const caseName = cleanHtml(info.사건명) || cleanHtml(item.사건명);
+  if (text.length <= 30) return null;
+  if (must && !must.test(`${caseName} ${summary} ${content}`)) return null;
+
   return {
     prec_id: id,
     case_no: toText(info.사건번호) || toText(item.사건번호),
     court: toText(info.법원명) || toText(item.법원명),
-    case_name: cleanHtml(info.사건명) || cleanHtml(item.사건명),
+    case_name: caseName,
     decision_date: toText(info.선고일자) || toText(item.선고일자),
     category,
     source_url: `https://www.law.go.kr/LSW/precInfoP.do?precSeq=${id}`,
-    raw_text: (summary || cleanHtml(info.판례내용)).slice(0, MAX_TEXT),
+    raw_text: text.slice(0, MAX_TEXT),
   };
 }
 
-async function findCases(query: string, category: string, exclude: Set<string>) {
+// found에 판례를 채웁니다. MIN_CASES건이 모이거나 시간이 다 되면 멈춥니다.
+async function collectCases(
+  query: string,
+  category: string,
+  exclude: Set<string>,
+  found: CaseItem[],
+  deadline: number
+) {
   const must = MUST_INCLUDE[query];
 
-  for (let page = 1; page <= MAX_PAGES; page++) {
+  for (let page = 1; page <= MAX_PAGES && Date.now() < deadline; page++) {
     const { total, items } = await searchCases(query, page);
     const fresh = items.filter((item) => {
       const id = toText(item.판례일련번호);
@@ -187,24 +203,21 @@ async function findCases(query: string, category: string, exclude: Set<string>) 
     });
 
     const picked = shuffle(fresh).slice(0, must ? MAX_CASES * 2 : MAX_CASES);
-    const settled = await Promise.allSettled(picked.map((item) => getCase(item, category)));
+    const settled = await Promise.allSettled(picked.map((item) => getCase(item, category, must)));
 
     const failed = settled.filter((r) => r.status === 'rejected');
     if (failed.length > 0) {
       console.error(`[law] 본문 조회 실패 ${failed.length}/${settled.length}건`, failed[0].reason);
-      if (failed.length === settled.length) throw failed[0].reason;
+      if (failed.length === settled.length && found.length === 0) throw failed[0].reason;
     }
 
-    const cases = settled
-      .flatMap((r) => (r.status === 'fulfilled' ? [r.value] : []))
-      .filter((c) => c.case_no && c.raw_text.length > 30)
-      .filter((c) => !must || must.test(`${c.case_name} ${c.raw_text}`))
-      .slice(0, MAX_CASES);
-
-    if (cases.length > 0) return cases;
-    if (page * LIST_SIZE >= total) break;
+    for (const r of settled) {
+      if (r.status !== 'fulfilled' || !r.value || found.length >= MAX_CASES) continue;
+      found.push(r.value);
+      exclude.add(r.value.prec_id);
+    }
+    if (found.length >= MIN_CASES || page * LIST_SIZE >= total) return;
   }
-  return [];
 }
 
 export async function POST(req: Request) {
@@ -215,11 +228,20 @@ export async function POST(req: Request) {
     const exclude = new Set(Array.isArray(input.excludeIds) ? input.excludeIds.map(String) : []);
     const keywords = shuffle(KEYWORD_MAP[category] ?? KEYWORD_MAP.random);
 
+    const cases: CaseItem[] = [];
+    const deadline = Date.now() + SEARCH_BUDGET_MS;
+
     for (const query of keywords) {
-      const cases = await findCases(query, category, exclude);
-      if (cases.length > 0) return NextResponse.json({ query, cases });
+      if (cases.length >= MIN_CASES || Date.now() >= deadline) break;
+      try {
+        await collectCases(query, category, exclude, cases, deadline);
+      } catch (err) {
+        // 이미 찾은 판례가 있으면 그것이라도 보여줍니다.
+        if (cases.length === 0) throw err;
+        console.error('[law] 추가 검색 실패:', err);
+      }
     }
-    return NextResponse.json({ query: keywords[0], cases: [] });
+    return NextResponse.json({ query: keywords[0], cases });
   } catch (err) {
     const message = err instanceof Error ? err.message : '판례 조회 실패';
     console.error('[law] 판례 조회 실패:', message);
