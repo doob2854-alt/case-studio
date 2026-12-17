@@ -27,7 +27,7 @@ export async function POST(req: Request) {
     const body = await req.json();
 
     if (body.mode === 'filter') {
-      const prompt = `아래 판례 목록을 읽고 유튜브 쇼츠 '실화 사연'으로 만들었을 때 가장 재미있고 반전 있는 사건을 골라 JSON 배열로만 답해줘. 마크다운 백틱(\`\`\`) 없이 순수 JSON만 출력해.
+      const prompt = `아래 판례 목록을 읽고 유튜브 쇼츠 '실화 사연'으로 만들었을 때 재미있고 반전 있는 순서대로 ${Math.min(5, body.cases.length)}건을 골라 JSON 배열로만 답해줘. 건수를 꼭 채워. 마크다운 백틱(\`\`\`) 없이 순수 JSON만 출력해.
 각 객체 필드:
 - prec_id (문자열)
 - hook_title (결말을 숨긴 15자 내외 훅 제목)
