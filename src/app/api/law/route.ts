@@ -1,100 +1,80 @@
 import { NextResponse } from 'next/server';
 
 const KEYWORD_MAP: Record<string, string[]> = {
-  random: ['층간소음', '임대차', '부정행위', '손해배상', '모욕'],
-  affair: ['부정행위', '위자료', '상간'],
-  noise: ['층간소음', '소음', '스토킹'],
-  lease: ['임대차', '보증금', '권리금'],
-  work: ['부당해고', '직장 내 괴롭힘', '임금'],
-};
-
-const LAW_HEADERS = {
-  Referer: 'https://case-studio-nine.vercel.app/',
+  random: ['층간소음', '임대차 보증금', '상간 위자료', '손해배상', '직장 내 괴롭힘'],
+  affair: ['부정행위 위자료', '상간자 손해배상', '이혼 재산분할'],
+  noise: ['층간소음 손해배상', '이웃 소음 갈등', '스토킹 처벌'],
+  lease: ['임대차 보증금 반환', '전세사기', '상가 권리금'],
+  work: ['부당해고', '직장 내 괴롭힘', '임금체불'],
 };
 
 export async function POST(req: Request) {
   try {
     const { category = 'random', excludeIds = [] } = await req.json();
-    const oc = (process.env.LAW_OC || '').trim();
-    if (!oc) {
-      return NextResponse.json({ error: 'LAW_OC 환경변수가 없습니다.' }, { status: 500 });
+    const apiKey = (process.env.GEMINI_API_KEY || '').trim();
+    if (!apiKey) {
+      return NextResponse.json({ error: 'GEMINI_API_KEY 환경변수가 없습니다.' }, { status: 500 });
     }
 
     const keywords = KEYWORD_MAP[category] || KEYWORD_MAP.random;
     const query = keywords[Math.floor(Math.random() * keywords.length)];
 
-    const searchUrl = `https://www.law.go.kr/DRF/lawSearch.do?OC=${encodeURIComponent(
-      oc
-    )}&target=prec&type=JSON&search=2&display=20&query=${encodeURIComponent(query)}`;
+    const prompt = `한국 대법원 또는 하급심의 실제 유명 판례 중 "${query}" 주제와 관련된 흥미로운 판례 5건을 골라 아래 JSON 배열 형식으로만 응답해줘.
+이미 제외할 사건번호/ID: ${JSON.stringify(excludeIds.slice(0, 20))}
 
-    const listRes = await fetch(searchUrl, {
-      cache: 'no-store',
-      headers: LAW_HEADERS,
-    });
-    const listText = await listRes.text();
+반드시 아래 키 이름을 정확히 지켜서 JSON 배열만 출력해:
+[
+  {
+    "prec_id": "고유번호(예: 2023다12345)",
+    "case_no": "사건번호(예: 2023다12345)",
+    "court": "법원명(예: 대법원)",
+    "case_name": "사건명",
+    "decision_date": "선고일자(YYYY-MM-DD)",
+    "raw_text": "판시사항 및 판결요지를 쇼츠 대본 소재로 쓰기 좋게 300~600자로 정리"
+  }
+]`;
 
-    let listData: any;
-    try {
-      listData = JSON.parse(listText);
-    } catch {
-      return NextResponse.json(
-        { error: `법제처 응답이 JSON이 아닙니다: ${listText.slice(0, 200)}` },
-        { status: 502 }
-      );
-    }
-
-    if (listData?.result && listData?.msg) {
-      return NextResponse.json(
-        { error: `법제처 API 오류: ${listData.result} (${listData.msg})` },
-        { status: 400 }
-      );
-    }
-
-    const rawItems = listData?.PrecSearch?.prec || [];
-    const items = Array.isArray(rawItems) ? rawItems : [rawItems];
-
-    const excludeSet = new Set(excludeIds);
-    const filtered = items
-      .filter((item: any) => item?.판례일련번호 && !excludeSet.has(String(item.판례일련번호)))
-      .slice(0, 8);
-
-    const details = await Promise.all(
-      filtered.map(async (item: any) => {
-        const id = String(item.판례일련번호);
-        try {
-          const detailUrl = `https://www.law.go.kr/DRF/lawService.do?OC=${encodeURIComponent(
-            oc
-          )}&target=prec&ID=${id}&type=JSON`;
-          const dRes = await fetch(detailUrl, {
-            cache: 'no-store',
-            headers: LAW_HEADERS,
-          });
-          const dData = await dRes.json();
-          const info = dData?.PrecService || {};
-          return {
-            prec_id: id,
-            case_no: info.사건번호 || item.사건번호 || '',
-            court: info.법원명 || item.법원명 || '',
-            case_name: info.사건명 || item.사건명 || '',
-            decision_date: info.선고일자 || item.선고일자 || '',
-            category,
-            source_url: `https://www.law.go.kr/LSW/precInfoP.do?precSeq=${id}`,
-            raw_text: [info.판시사항, info.판결요지].filter(Boolean).join('\n\n').slice(0, 1500),
-          };
-        } catch {
-          return null;
-        }
-      })
+    const res = await fetch(
+      `https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent?key=${encodeURIComponent(apiKey)}`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          contents: [{ parts: [{ text: prompt }] }],
+          generationConfig: {
+            responseMimeType: 'application/json',
+          },
+        }),
+        cache: 'no-store',
+      }
     );
 
-    const validCases = details.filter((c) => c && c.raw_text.length > 30);
+    const data = await res.json();
+    if (!res.ok) {
+      return NextResponse.json(
+        { error: `Gemini API 오류: ${data?.error?.message || res.statusText}` },
+        { status: 500 }
+      );
+    }
 
-    return NextResponse.json({
-      query,
-      cases: validCases,
-      debug_total: items.length,
-    });
+    const rawText = data?.candidates?.[0]?.content?.parts?.[0]?.text || '[]';
+    const cleanText = rawText.replace(/^```json\s*/i, '').replace(/```\s*$/, '').trim();
+    const parsed = JSON.parse(cleanText);
+    const items = Array.isArray(parsed) ? parsed : [];
+
+    const cases = items.map((item: any, idx: number) => ({
+      prec_id: String(item.prec_id || item.case_no || `${Date.now()}-${idx}`),
+      case_no: String(item.case_no || ''),
+      court: String(item.court || '법원'),
+      case_name: String(item.case_name || query),
+      decision_date: String(item.decision_date || ''),
+      category,
+      source_url: `https://www.law.go.kr/precSc.do?query=${encodeURIComponent(item.case_no || item.case_name || query)}`,
+      raw_text: String(item.raw_text || ''),
+    }));
+
+    return NextResponse.json({ query, cases });
   } catch (err: any) {
-    return NextResponse.json({ error: err?.message || '판례 조회 실패' }, { status: 500 });
+    return NextResponse.json({ error: err?.message || '판례 생성 실패' }, { status: 500 });
   }
 }
