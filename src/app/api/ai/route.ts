@@ -1,10 +1,14 @@
 import { NextResponse } from 'next/server';
 
+export const maxDuration = 60;
+
+const GEMINI_MODEL = 'gemini-3.5-flash-lite';
+
 async function callGemini(prompt: string) {
   const apiKey = process.env.GEMINI_API_KEY;
   if (!apiKey) throw new Error('GEMINI_API_KEY 환경변수가 없습니다.');
 
-  const url = `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${apiKey}`;
+  const url = `https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_MODEL}:generateContent?key=${apiKey}`;
   const res = await fetch(url, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -29,6 +33,10 @@ export async function POST(req: Request) {
 - hook_title (결말을 숨긴 15자 내외 훅 제목)
 - summary (무슨 일인지와 반전 포인트 2줄 요약)
 
+[반드시 지킬 것]
+- 판례 데이터에 적힌 사실만 사용하고, 없는 내용은 지어내지 마.
+- prec_id는 판례 데이터의 값을 그대로 옮겨 적어.
+
 [판례 데이터]
 ${JSON.stringify(body.cases)}`;
       const text = await callGemini(prompt);
@@ -44,6 +52,7 @@ ${JSON.stringify(body.cases)}`;
 2. 구성: 반복되는 상황 2 : 의외의 행동 3 : 법원 결과 3
 3. 특정인 단서(지역·직업·정확한 날짜)와 욕설은 제외/순화
 4. 마지막 한 줄은 질문이 아니라 판결을 생활말로 정리
+5. 아래 사건 정보에 있는 사실과 판결 결과만 사용하고, 없는 사건 경위·금액·결과는 지어내지 말 것
 
 [사건 정보]
 사건번호: ${body.case_no} (${body.court})
